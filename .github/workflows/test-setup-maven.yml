@@ -1,0 +1,83 @@
+name: Test setup-maven
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  image-cache-hit:            # 0 Central downloads
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        version: ['3.8.7', '3.9.1', '3.9.2', '3.9']
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Seed tool cache exactly like actions-runner-autoscaler build-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TOOL_CACHE/maven"
+          for v in 3.8.7 3.9.1 3.9.2; do
+            mkdir -p "$root/$v/x64/bin"
+            printf '#!/bin/sh\necho "STUB-MAVEN %s"\n' "$v" > "$root/$v/x64/bin/mvn"
+            chmod +x "$root/$v/x64/bin/mvn"
+            touch "$root/$v/x64.complete"
+            cp -a "$root/$v/x64" "$root/$v/arm64"
+            touch "$root/$v/arm64.complete"
+          done
+      - name: Record MAVEN_HOME / M2_HOME before the action
+        shell: bash
+        run: echo "MAVEN_HOME=${MAVEN_HOME-<unset>} M2_HOME=${M2_HOME-<unset>}" > "$RUNNER_TEMP/maven-env.before"
+      - uses: ./
+        with:
+          maven-version: ${{ matrix.version }}
+      - name: Assert cache hit, PATH via GITHUB_PATH, MAVEN_HOME/M2_HOME unchanged
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ runner.arch }}" in X64) a=x64;; ARM64) a=arm64;; esac
+          want="${{ matrix.version }}"; [ "$want" = 3.9 ] && want=3.9.2
+          test "$(command -v mvn)" = "$RUNNER_TOOL_CACHE/maven/$want/$a/bin/mvn"
+          mvn | grep -qx "STUB-MAVEN $want"     # a re-download would replace the stub
+          before="$(cat "$RUNNER_TEMP/maven-env.before")"
+          after="MAVEN_HOME=${MAVEN_HOME-<unset>} M2_HOME=${M2_HOME-<unset>}"
+          echo "before: $before"; echo "after:  $after"
+          test "$after" = "$before"
+
+  real-download:              # exactly 2 Central downloads (GitHub egress)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest,    version: '',      expect: '3.8.2' }  # omitted input -> default
+          - { runner: ubuntu-24.04-arm, version: '3.9.2', expect: '3.9.2' }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.version == ''
+        uses: ./
+      - if: matrix.version != ''
+        uses: ./
+        with:
+          maven-version: ${{ matrix.version }}
+      - name: Assert real Maven installed and cached
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ runner.arch }}" in X64) a=x64;; ARM64) a=arm64;; esac
+          d="$RUNNER_TOOL_CACHE/maven/${{ matrix.expect }}/$a"
+          test -f "$d.complete" && test -x "$d/bin/mvn"
+          test "$(command -v mvn)" = "$d/bin/mvn"
+          mvn -v | tee /dev/stderr | grep -q "Apache Maven ${{ matrix.expect }}"
+          touch "$d/.sentinel"                  # removed if cacheDir re-runs
+      - name: Second run must hit the cache
+        uses: ./
+        with:
+          maven-version: ${{ matrix.expect }}
+      - name: Assert no re-download
+        shell: bash
+        run: |
+          case "${{ runner.arch }}" in X64) a=x64;; ARM64) a=arm64;; esac
+          test -f "$RUNNER_TOOL_CACHE/maven/${{ matrix.expect }}/$a/.sentinel"
